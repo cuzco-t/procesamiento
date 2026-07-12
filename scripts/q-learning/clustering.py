@@ -58,6 +58,12 @@ RANDOM_STATE = 42
 print("Leyendo datos...")
 df = pd.read_csv(FILE_PATH)
 
+# Guardar información de tipo_tarea y nombre_dataset (columnas 1 y 2, 0-indexed)
+dataset_info = df.iloc[:, [1, 2]].copy() if df.shape[1] > 2 else None
+if dataset_info is not None:
+    dataset_info.columns = ['tipo_tarea', 'nombre_dataset']
+    print(f"Información de datasets capturada: {len(dataset_info)} registros")
+
 # Descartar columnas según configuración
 cols_to_drop = []
 if SKIP_FIRST_COLS > 0:
@@ -73,6 +79,27 @@ print(f"Datos cargados: {X.shape[0]} muestras, {X.shape[1]} características.")
 # ============================
 # 2. FUNCIONES AUXILIARES
 # ============================
+def guardar_datasets_por_cluster(labels, nombre_algoritmo, dataset_info=None):
+    """
+    Guarda un CSV con los datasets agrupados por cluster.
+    Formato: cluster, tipo_tarea, nombre_dataset
+    """
+    if dataset_info is None:
+        print(f"Advertencia: No hay información de datasets para {nombre_algoritmo}")
+        return
+    
+    # Crear dataframe con cluster y información de dataset
+    df_resultado = dataset_info.copy()
+    df_resultado['cluster'] = labels
+    
+    # Reorganizar columnas
+    df_resultado = df_resultado[['cluster', 'tipo_tarea', 'nombre_dataset']]
+    
+    # Guardar archivo
+    nombre_archivo = f"data/datasets_por_cluster_{nombre_algoritmo}.csv"
+    df_resultado.to_csv(nombre_archivo, index=False)
+    print(f"Archivo guardado: {nombre_archivo}")
+
 def encontrar_eps_kneed(X, min_samples):
     """Estima epsilon para DBSCAN usando el gráfico de k-distancias."""
     neigh = NearestNeighbors(n_neighbors=min_samples)
@@ -236,6 +263,7 @@ plt.show()
 km_opt = KMeans(n_clusters=k_optimo, random_state=RANDOM_STATE, n_init=10)
 labels_kmeans = km_opt.fit_predict(X)
 
+guardar_datasets_por_cluster(labels_kmeans, f"kmeans_k{k_optimo}", dataset_info)
 plot_2d3d(X, labels_kmeans, f'K-means (k={k_optimo})')
 
 # --- 3.2 DBSCAN ---
@@ -253,6 +281,7 @@ n_clusters_db = len(set(labels_dbscan)) - (1 if -1 in labels_dbscan else 0)
 n_ruido = list(labels_dbscan).count(-1)
 print(f"Clusters encontrados: {n_clusters_db}, Ruido: {n_ruido} puntos")
 
+guardar_datasets_por_cluster(labels_dbscan, f"dbscan_eps{eps:.4f}", dataset_info)
 plot_2d3d(X, labels_dbscan, f'DBSCAN (eps={eps:.3f}, min_s={min_s})', noise_label=-1)
 
 # --- 3.3 Mean-Shift ---
@@ -270,6 +299,7 @@ labels_ms = ms.fit_predict(X)
 n_clusters_ms = len(np.unique(labels_ms))
 print(f"Número de clusters: {n_clusters_ms}")
 
+guardar_datasets_por_cluster(labels_ms, f"meanshift_bw{bw:.4f}", dataset_info)
 plot_2d3d(X, labels_ms, f'Mean-Shift (bw={bw:.3f})')
 
 # --- 3.4 Gaussian Mixture Models (EM) ---
@@ -287,6 +317,8 @@ print(f"Número óptimo de componentes (BIC): {n_optimo_gmm}")
 
 gmm_opt = GaussianMixture(n_components=n_optimo_gmm, random_state=RANDOM_STATE, covariance_type='full')
 labels_gmm = gmm_opt.fit_predict(X)
+
+guardar_datasets_por_cluster(labels_gmm, f"gmm_n{n_optimo_gmm}", dataset_info)
 
 # Gráfico del BIC
 plt.figure(figsize=(6,4))
@@ -307,6 +339,7 @@ print(f"Usando n_clusters = {k_optimo} (mismo que K-means)")
 agg = AgglomerativeClustering(n_clusters=k_optimo, linkage='ward')
 labels_agg = agg.fit_predict(X)
 
+guardar_datasets_por_cluster(labels_agg, f"aglomerativo_n{k_optimo}", dataset_info)
 plot_2d3d(X, labels_agg, f'Aglomerativo (n_clusters={k_optimo})')
 
 print("¡Todos los análisis terminados!")

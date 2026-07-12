@@ -1,0 +1,289 @@
+\documentclass[12pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{listings}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{geometry}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\geometry{left=2.5cm, right=2.5cm, top=2.5cm, bottom=2.5cm}
+
+\lstset{
+    language=Python,
+    basicstyle=\footnotesize\ttfamily,
+    keywordstyle=\color{blue},
+    commentstyle=\color{gray},
+    stringstyle=\color{red},
+    numbers=left,
+    numberstyle=\tiny,
+    breaklines=true,
+    frame=single
+}
+
+\title{Metodología de Aprendizaje por Refuerzo Basada en Clustering para el Control de Procesos Industriales}
+\author{[Nombre del autor]}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\tableofcontents
+\newpage
+
+\section{Resumen de la Metodología}
+\label{sec:resumen}
+
+En el presente trabajo se desarrolló un sistema de control inteligente basado en \emph{Q-Learning} que opera sobre un espacio de estados discretizado mediante técnicas de \emph{clustering}. El objetivo principal es aprender una política de control óptima que maximice la recompensa acumulada en un proceso industrial modelado a través de registros históricos almacenados en una base de datos PostgreSQL.
+
+La metodología implementada consta de las siguientes etapas fundamentales:
+
+\begin{enumerate}
+    \item \textbf{Discretización del espacio de estados} mediante $K$-means con $K=10$ centroides precomputados.
+    \item \textbf{Preprocesamiento de vectores de estado} de 185 dimensiones, incluyendo reemplazo de valores centinela.
+    \item \textbf{Asignación de cada observación} al centroide más cercano usando distancia euclidiana.
+    \item \textbf{Generación de transiciones} a partir de registros de la base de datos (estado actual, acción, recompensa, estado siguiente).
+    \item \textbf{Entrenamiento del algoritmo Q-Learning} con exploración $\varepsilon$-greedy y decaimiento exponencial.
+    \item \textbf{Optimización de hiperparámetros} mediante \emph{Optuna} con 50 trials por pliegue y validación cruzada de 3 pliegues.
+    \item \textbf{Entrenamiento final} sobre todos los datos y extracción de la política determinista.
+    \item \textbf{Serialización} de todos los artefactos del modelo para despliegue.
+\end{enumerate}
+
+\section{Discretización del Espacio de Estados}
+
+El espacio de estados original está compuesto por vectores de 185 dimensiones que representan las variables de proceso en un instante dado. Para hacer factible el aprendizaje por refuerzo, se aplicó un proceso de discretización basado en \emph{K-means clustering}.
+
+\subsection{Obtención de los Centroides}
+
+Los centroides fueron precomputados utilizando el algoritmo $K$-means sobre el conjunto completo de vectores de estado históricos. Se seleccionó $K=10$ como el número óptimo de clusters basándose en el criterio de la \emph{inercia} (suma de distancias intra-cluster). Los centroides resultantes se almacenaron en el archivo \texttt{centroides\_k10.csv}, el cual contiene 10 vectores de 185 componentes cada uno.
+
+\subsection{Preprocesamiento de Vectores de Estado}
+
+Antes de la asignación a clusters, cada vector de estado se somete a un preprocesamiento que normaliza valores centinela que representan errores de sensores o estados no válidos:
+
+\begin{itemize}
+    \item El valor $-1111.0$ se reemplaza por $-1.0$.
+    \item El valor $2222.0$ se reemplaza por $2.0$.
+\end{itemize}
+
+Este reemplazo evita que la distancia euclidiana se distorsione por valores atípicos artificiales, permitiendo una asignación más robusta a los centroides.
+
+\subsection{Asignación a Clusters}
+
+Para cada vector de estado preprocesado $\mathbf{s} \in \mathbb{R}^{185}$, se calcula la distancia euclidiana a cada centroide $\mathbf{c}_k$:
+
+\begin{equation}
+d_k = \|\mathbf{s} - \mathbf{c}_k\|_2 = \sqrt{\sum_{i=1}^{185} (s_i - c_{k,i})^2} \quad \text{para } k = 1, \dots, 10
+\end{equation}
+
+El cluster asignado es aquel que minimiza esta distancia:
+
+\begin{equation}
+\text{cluster\_id} = \arg\min_{k} d_k
+\end{equation}
+
+Un \texttt{ID de estado} único se genera concatenando el identificador del cluster y la fase del pipeline (\texttt{paso\_t}) en la que se encuentra el proceso:
+
+\begin{equation}
+\text{state\_id} = (\text{cluster\_id}, \text{paso\_t})
+\end{equation}
+
+Este enfoque produce un espacio de estados discretos finito de tamaño $10 \times N_{\text{pasos}}$, donde $N_{\text{pasos}}$ es el número de fases del pipeline, típicamente alrededor de 16, resultando en aproximadamente 160 estados distintos observados en los datos históricos.
+
+\section{Generación de Transiciones}
+
+Las transiciones se extraen de la base de datos PostgreSQL que almacena el historial completo del proceso. Cada registro contiene:
+
+\begin{itemize}
+    \item \texttt{estado\_actual}: Vector de 185 dimensiones en formato texto.
+    \item \texttt{accion}: Identificador de la acción tomada (entero entre 0 y 94).
+    \item \texttt{recompensa}: Valor escalar de recompensa obtenida.
+    \item \texttt{estado\_siguiente}: Vector de 185 dimensiones, o nulo si es estado terminal.
+    \item \texttt{paso\_t}: Fase del pipeline en que se encuentra el proceso.
+    \item \texttt{fold}: Indicador del pliegue para validación cruzada.
+\end{itemize}
+
+Cada transición se procesa de la siguiente manera:
+
+\begin{enumerate}
+    \item Se parsea el vector \texttt{estado\_actual} a un arreglo NumPy.
+    \item Se reemplazan los valores centinela.
+    \item Se asigna al cluster correspondiente y se genera el \texttt{state\_id}.
+    \item Se repite el proceso para \texttt{estado\_siguiente} (si es no nulo).
+    \item Se registra la tupla $(s, a, r, s')$ donde $s' = \text{None}$ si es terminal.
+\end{enumerate}
+
+La acción $a$ es un entero en el rango $[0, 94]$, correspondiente a 95 acciones posibles definidas por la discretización de las variables de control continuas del proceso.
+
+\section{Algoritmo de Q-Learning}
+
+Se implementó el algoritmo clásico de Q-Learning \emph{off-policy} para aprender la función de valor $Q(s, a)$ que representa la recompensa futura esperada al tomar la acción $a$ en el estado $s$.
+
+\subsection{Ecuación de Actualización de Bellman}
+
+La actualización de la tabla $Q$ sigue la ecuación de Bellman para Q-Learning:
+
+\begin{equation}
+Q(s, a) \leftarrow Q(s, a) + \alpha \left[ r + \gamma \max_{a'} Q(s', a') - Q(s, a) \right]
+\end{equation}
+
+donde:
+\begin{itemize}
+    \item $\alpha$ es la tasa de aprendizaje (\emph{learning rate}).
+    \item $\gamma$ es el factor de descuento (\emph{discount factor}).
+    \item $r$ es la recompensa inmediata recibida.
+    \item $\max_{a'} Q(s', a')$ es el valor máximo del siguiente estado (0 si $s'$ es terminal).
+\end{itemize}
+
+\subsection{Mecanismo de Exploración $\varepsilon$-Greedy}
+
+Para balancear exploración y explotación durante el entrenamiento, se emplea la política $\varepsilon$-greedy:
+
+\begin{equation}
+\pi(s) = 
+\begin{cases}
+\arg\max_a Q(s, a) & \text{con probabilidad } (1 - \varepsilon) \\
+\text{acción aleatoria} & \text{con probabilidad } \varepsilon
+\end{cases}
+\end{equation}
+
+El valor de $\varepsilon$ decae exponencialmente a lo largo de los episodios:
+
+\begin{equation}
+\varepsilon_{\text{episodio}+1} = \max(\varepsilon_{\min}, \varepsilon_{\text{episodio}} \times \varepsilon_{\text{decay}})
+\end{equation}
+
+\subsection{Parámetros del Algoritmo}
+
+Los hiperparámetros optimizados incluyen:
+\begin{itemize}
+    \item \texttt{learning\_rate} ($\alpha$): Rango de búsqueda $[0.01, 0.5]$.
+    \item \texttt{discount\_factor} ($\gamma$): Rango de búsqueda $[0.8, 0.99]$.
+    \item \texttt{epsilon\_start} ($\varepsilon_0$): Rango $[0.5, 1.0]$.
+    \item \texttt{epsilon\_end} ($\varepsilon_{\min}$): Rango $[0.01, 0.1]$.
+    \item \texttt{epsilon\_decay}: Rango $[0.95, 0.999]$.
+    \item \texttt{n\_episodes}: Rango $[100, 2000]$.
+\end{itemize}
+
+\section{Optimización de Hiperparámetros}
+
+La optimización de hiperparámetros se realizó utilizando el framework \emph{Optuna} con el muestreador \emph{TPE (Tree-structured Parzen Estimator)}.
+
+\subsection{Validación Cruzada de 3 Pliegues}
+
+Se empleó validación cruzada de 3 pliegues (\emph{3-fold cross-validation}) para evaluar la capacidad de generalización del modelo. Los datos históricos contienen una columna \texttt{fold} que asigna cada registro a uno de los tres pliegues de manera estratificada.
+
+Para cada combinación de hiperparámetros propuesta por Optuna:
+
+\begin{enumerate}
+    \item Se entrena el Q-Learning en los datos de entrenamiento (2 pliegues).
+    \item Se evalúa la política aprendida en el pliegue de validación.
+    \item La métrica objetivo es la recompensa promedio por episodio en el conjunto de validación.
+\end{enumerate}
+
+El proceso se repite para los 3 pliegues, y la métrica final es el promedio de las recompensas promedio de validación.
+
+\subsection{Proceso de Búsqueda}
+
+Optuna ejecuta 50 trials por cada pliegue, totalizando 150 evaluaciones de hiperparámetros. El mejor conjunto de hiperparámetros se selecciona como aquel que maximiza la recompensa promedio en validación.
+
+\section{Entrenamiento Final y Extracción de Política}
+
+\subsection{Reentrenamiento con Todos los Datos}
+
+Una vez identificados los mejores hiperparámetros, se realiza un entrenamiento final sobre todos los datos disponibles (los 3 pliegues combinados). Este entrenamiento produce la tabla $Q$ final de dimensiones $N_{\text{estados}} \times 95$, donde $N_{\text{estados}}$ es el número de estados únicos observados (aproximadamente 160).
+
+\subsection{Extracción de la Política Determinista}
+
+La política óptima $\pi^*$ se extrae de la tabla $Q$ final mediante la regla greedy:
+
+\begin{equation}
+\pi^*(s) = \arg\max_a Q(s, a)
+\end{equation}
+
+Para cada estado $s$, se selecciona la acción $a$ con el valor $Q$ más alto y se registra dicho valor como el \emph{Q-value} correspondiente.
+
+\section{Artefactos Generados}
+
+Todos los artefactos del modelo se serializan en el directorio \texttt{results/} con la siguiente estructura:
+
+\begin{itemize}
+    \item \texttt{results/cv\_results/fold1/}, \texttt{fold2/}, \texttt{fold3/}: Resultados de cada pliegue durante la validación cruzada.
+    \item \texttt{results/final\_model/}: Modelo final entrenado con todos los datos.
+\end{itemize}
+
+\subsection{Archivos Generados en \texttt{results/final\_model/}}
+
+\begin{enumerate}
+    \item \texttt{q\_table.npy}: Arreglo NumPy de la tabla $Q$ final (estados $\times$ 95 acciones).
+    \item \texttt{agent.pkl}: Objeto agente serializado con pickle, que contiene la tabla $Q$ y los hiperparámetros.
+    \item \texttt{policy.json}: Política determinista en formato JSON con la siguiente estructura:
+    \begin{lstlisting}[language=JSON, caption={Estructura del archivo policy.json}]
+{
+  "state_id_1": {"action": 42, "q_value": 0.85},
+  "state_id_2": {"action": 17, "q_value": 0.92},
+  ...
+}
+    \end{lstlisting}
+    \item \texttt{hyperparameters.json}: Hiperparámetros óptimos encontrados:
+    \begin{lstlisting}[language=JSON, caption={Estructura de hyperparameters.json}]
+{
+  "learning_rate": 0.15,
+  "discount_factor": 0.95,
+  "epsilon_start": 0.8,
+  "epsilon_end": 0.05,
+  "epsilon_decay": 0.98,
+  "n_episodes": 500
+}
+    \end{lstlisting}
+    \item \texttt{metrics.json}: Métricas finales del modelo:
+    \begin{lstlisting}[language=JSON, caption={Estructura de metrics.json}]
+{
+  "average_reward": 0.72,
+  "state_coverage": 0.85,
+  "action_distribution": {
+    "0": 0.05,
+    "42": 0.12,
+    ...
+  }
+}
+    \end{lstlisting}
+\end{enumerate}
+
+\subsection{Archivo de Resumen Global}
+
+Además se genera \texttt{results/summary.json} que contiene un resumen comparativo de los resultados de validación cruzada y la selección del mejor modelo:
+
+\begin{lstlisting}[language=JSON, caption={Estructura de summary.json}]
+{
+  "best_hyperparameters": {...},
+  "fold_results": {
+    "fold1": {"avg_reward": 0.68, "n_states": 145, ...},
+    "fold2": {"avg_reward": 0.71, "n_states": 152, ...},
+    "fold3": {"avg_reward": 0.69, "n_states": 148, ...}
+  },
+  "final_model": {
+    "n_states": 160,
+    "n_actions": 95,
+    "avg_reward": 0.72
+  }
+}
+\end{lstlisting}
+
+\section{Interpretación de Resultados}
+
+La política aprendida asigna una acción específica a cada combinación de cluster (región del espacio de estados) y fase del pipeline. Esto permite que el sistema de control actúe de manera diferenciada según la región del espacio de estados en la que se encuentre el proceso y la etapa del pipeline.
+
+La recompensa promedio obtenida refleja la calidad de la política aprendida, mientras que la cobertura de estados indica qué proporción del espacio de estados discretizado fue visitada durante el entrenamiento. Una alta cobertura sugiere que el agente ha explorado adecuadamente las diferentes regiones del proceso.
+
+\section{Conclusiones}
+
+La combinación de clustering para discretización del espacio de estados con Q-Learning para aprendizaje de política ha demostrado ser efectiva para el control de procesos industriales complejos. El uso de validación cruzada y optimización de hiperparámetros garantiza que el modelo generalice bien a datos no vistos.
+
+La metodología presentada es generalizable a otros dominios que requieran control secuencial basado en datos históricos, siempre que se disponga de un espacio de estados continuo que pueda ser discretizado mediante técnicas de clustering.
+
+\end{document}
